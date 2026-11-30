@@ -49,24 +49,14 @@ PRODUCT_URL = "https://www.meesho.com/s/p/{code}"
 
 NOT_IN_SHEET = "Not in the Meesho sheet"
 
-#: Explicit SKU -> Meesho STYLE IDs (checked in priority order) for products whose Meesho
-#: STYLE ID differs from our catalogue SKU — e.g. numeric Meesho-generated codes or `-N`/`_N`
-#: catalog variants — without having to edit either Google Sheet.
+#: Explicit SKU -> Meesho STYLE IDs for products whose Meesho code cannot be derived from our
+#: SKU (numeric Meesho-generated codes or alternate codes). `_N` / `-N` variants are matched
+#: generically in `listing_for`.
 STYLE_ALIASES: dict[str, tuple[str, ...]] = {
     "IMEFTCNP600": ("157440795_4",),  # Facial Tissue Non-Premium (100 x 6) - Pack of 1
     "IME-HW-RSE-1LP-2PK": ("734223489_5",),  # Hand Wash Rose 1L Pouch - Pack of 2
-    "IMEBPBP2": ("IMEBPBP2-N", "IMEBPB2"),  # Bamboo Paddle Brush - Pack of 2
+    "IMEBPBP2": ("IMEBPB2",),  # Bamboo Paddle Brush - Pack of 2 (fallback if IMEBPBP2-N absent)
     "IMECTCP2": ("DMWC4KKP",),  # Copper Tongue Cleaner Set of 2 - Pack of 1
-    # Duplicate `_N` listings on Meesho, used as fallbacks if the primary STYLE ID drops out
-    # of a future Price Recommendations export.
-    "IMEGBNPM30_1P3": ("IMEGBNPM30_1P3_N",),
-    "IMEGBNPM30_1P15": ("IMEGBNPM30_1P15_N",),
-    "IMEGBNPS30_1P3": ("IMEGBNPS30_1P3_N",),
-    "IMEGBNPS30_1P6": ("IMEGBNPS30_1P6_N",),
-    "IMEGBNPS30_1P10": ("IMEGBNPS30_1P10_N",),
-    "IMEGBNPS30_1P15": ("IMEGBNPS30_1P15_N",),
-    "IMERBT1": ("IMERBT1_N",),
-    "IMERBT2": ("IMERBT2_N",),
 }
 
 
@@ -186,30 +176,49 @@ def _product_id(url: str | None) -> int | None:
         return None
 
 
-def listing_for(product: Product, listings: dict[str, Listing]) -> Listing | None:
-    """This product's row on the Meesho sheet: by SKU = STYLE ID, then through the "Meesho Link"
-    product id on our sheet, and finally via STYLE_ALIASES for products Meesho knows by another
-    code (numeric STYLE IDs, `-N`/`_N` variants, or renamed listings)."""
+def _own_skus(products: list[Product]) -> set[str]:
+    return {_key(p.sku) for p in products if not p.competitor_of}
+
+
+def listing_for(
+    product: Product,
+    listings: dict[str, Listing],
+    own_skus: set[str] | None = None,
+) -> Listing | None:
+    """This product's row on the Meesho sheet:
+    1. Exact SKU = STYLE ID
+    2. "Meesho Link" product id on our sheet
+    3. Generic `_N` / `-N` suffix fallback (skipped if that suffixed SKU is its own product in our sheet)
+    4. Explicit STYLE_ALIASES for numeric or alternate Meesho STYLE IDs
+    """
     if product.competitor_of:
         return None
     sku = _key(product.sku)
-    listing = listings.get(sku)
-    if listing is None and (pid := _product_id(product.url_for(MARKETPLACE))):
-        listing = next((x for x in listings.values() if x.product_id == pid), None)
-    if listing is None:
-        for alias in STYLE_ALIASES.get(sku, ()):
-            if (listing := listings.get(_key(alias))) is not None:
-                break
-    return listing
+    if (listing := listings.get(sku)) is not None:
+        return listing
+    if (pid := _product_id(product.url_for(MARKETPLACE))) is not None:
+        if (listing := next((x for x in listings.values() if x.product_id == pid), None)) is not None:
+            return listing
+    for suffix in ("_N", "-N"):
+        candidate = f"{sku}{suffix}"
+        if own_skus and candidate in own_skus:
+            continue
+        if (listing := listings.get(candidate)) is not None:
+            return listing
+    for alias in STYLE_ALIASES.get(sku, ()):
+        if (listing := listings.get(_key(alias))) is not None:
+            return listing
+    return None
 
 
 def urls_for(products: list[Product], listings: dict[str, Listing]) -> dict[str, dict[str, str]]:
     """{sku: {"meesho": link}} for products on the Meesho sheet, merged into `products.urls`
     when the catalogue is synced. A link typed in our sheet's "Meesho Link" column wins over
     this one (see Store.sync_products), so this only fills the products that have none."""
+    own = _own_skus(products)
     out: dict[str, dict[str, str]] = {}
     for product in products:
-        listing = listing_for(product, listings)
+        listing = listing_for(product, listings, own)
         if listing and listing.url:
             out[product.sku] = {MARKETPLACE: listing.url}
     return out
@@ -234,11 +243,12 @@ def cells_for(
     link for it (so its cell says why there is no price instead of "awaiting check" forever).
     `changed` then saves that once, not every run.
     """
+    own = _own_skus(products)
     cells: list[tuple[str, Cell]] = []
     for product in products:
         if product.competitor_of:
             continue
-        listing = listing_for(product, listings)
+        listing = listing_for(product, listings, own)
         if listing is None:
             if product.sku in previously_listed or product.url_for(MARKETPLACE):
                 cells.append(
@@ -292,7 +302,8 @@ def _main() -> int:
     for sku, cell in priced:
         url = next(p for p in products if p.sku == sku).url_for(MARKETPLACE) or ""
         print(f"  {sku:<22} {cell.status.value:<13} ₹{cell.price:<5g} {url}  {cell.note or ''}")
-    missing = [p.sku for p in own if listing_for(p, listings) is None]
+    own_keys = _own_skus(products)
+    missing = [p.sku for p in own if listing_for(p, listings, own_keys) is None]
     print(f"\nnot on the Meesho sheet ({len(missing)}): {', '.join(missing)}")
     return 0
 
