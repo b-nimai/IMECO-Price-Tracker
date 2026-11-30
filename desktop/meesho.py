@@ -49,6 +49,26 @@ PRODUCT_URL = "https://www.meesho.com/s/p/{code}"
 
 NOT_IN_SHEET = "Not in the Meesho sheet"
 
+#: Explicit SKU -> Meesho STYLE IDs (checked in priority order) for products whose Meesho
+#: STYLE ID differs from our catalogue SKU — e.g. numeric Meesho-generated codes or `-N`/`_N`
+#: catalog variants — without having to edit either Google Sheet.
+STYLE_ALIASES: dict[str, tuple[str, ...]] = {
+    "IMEFTCNP600": ("157440795_4",),  # Facial Tissue Non-Premium (100 x 6) - Pack of 1
+    "IME-HW-RSE-1LP-2PK": ("734223489_5",),  # Hand Wash Rose 1L Pouch - Pack of 2
+    "IMEBPBP2": ("IMEBPBP2-N", "IMEBPB2"),  # Bamboo Paddle Brush - Pack of 2
+    "IMECTCP2": ("DMWC4KKP",),  # Copper Tongue Cleaner Set of 2 - Pack of 1
+    # Duplicate `_N` listings on Meesho, used as fallbacks if the primary STYLE ID drops out
+    # of a future Price Recommendations export.
+    "IMEGBNPM30_1P3": ("IMEGBNPM30_1P3_N",),
+    "IMEGBNPM30_1P15": ("IMEGBNPM30_1P15_N",),
+    "IMEGBNPS30_1P3": ("IMEGBNPS30_1P3_N",),
+    "IMEGBNPS30_1P6": ("IMEGBNPS30_1P6_N",),
+    "IMEGBNPS30_1P10": ("IMEGBNPS30_1P10_N",),
+    "IMEGBNPS30_1P15": ("IMEGBNPS30_1P15_N",),
+    "IMERBT1": ("IMERBT1_N",),
+    "IMERBT2": ("IMERBT2_N",),
+}
+
 
 @dataclass(frozen=True)
 class Listing:
@@ -167,13 +187,19 @@ def _product_id(url: str | None) -> int | None:
 
 
 def listing_for(product: Product, listings: dict[str, Listing]) -> Listing | None:
-    """This product's row on the Meesho sheet: by SKU = STYLE ID, or else through the "Meesho
-    Link" on our sheet, for a product Meesho knows by another code (IMECTCP2 is DMWC4KKP)."""
+    """This product's row on the Meesho sheet: by SKU = STYLE ID, then through the "Meesho Link"
+    product id on our sheet, and finally via STYLE_ALIASES for products Meesho knows by another
+    code (numeric STYLE IDs, `-N`/`_N` variants, or renamed listings)."""
     if product.competitor_of:
         return None
-    listing = listings.get(_key(product.sku))
+    sku = _key(product.sku)
+    listing = listings.get(sku)
     if listing is None and (pid := _product_id(product.url_for(MARKETPLACE))):
         listing = next((x for x in listings.values() if x.product_id == pid), None)
+    if listing is None:
+        for alias in STYLE_ALIASES.get(sku, ()):
+            if (listing := listings.get(_key(alias))) is not None:
+                break
     return listing
 
 
